@@ -6,21 +6,37 @@ import { NextRequest, NextResponse } from "next/server";
 
 const AI_BASE_URL = "https://api.aihubmix.com/v1";
 
-/** OCR 使用 3.5-flash：兼顾识别准确度与响应速度（2.5-flash 已被 aihubmix 下线） */
-const OCR_MODEL = "gemini-3.5-flash";
+/**
+ * 模型候选名单：按顺序尝试，前一个下线或出错就自动换下一个，避免单个模型下线导致功能不可用。
+ * （aihubmix 已多次下线模型：gemini-2.5-flash、gemini-2.5-pro 都曾直接 404）
+ *
+ * - gpt-chat-latest 是 OpenAI 的浮动名，换代后自动指向新模型，不会下线；
+ *   但带版本号的 gpt-5.x-chat-latest 照样会下线，不要用。
+ *   它不接受自定义 temperature / reasoning_effort，调用时不传。
+ * - Gemini 用 reasoning_effort: minimal 关闭思考，响应更快且 token 全用于输出。
+ */
+const OCR_MODELS = [
+  // 手写识别 Gemini 明显更准（实测能略过老师红笔批注），约 4s；GPT 会把批注一起抄进去，只做兜底
+  "gemini-3.5-flash",
+  "gemini-3.8-flash",
+  "gpt-chat-latest",
+];
 
-/** 评语生成使用快速模型并关闭思考：50-80 字评语不需要推理，实测约 2-4s，质量与 pro 相当（2.5-pro 已下线） */
-const COMMENT_MODEL = "gemini-3.8-flash";
+const COMMENT_MODELS = [
+  // 50-80 字评语不需要推理；GPT 浮动名约 3s，不怕下线
+  "gpt-chat-latest",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+];
+
+/** 这些错误换模型也没用（key 无效 / 余额不足 / 图片过大），直接返回 */
+const NO_FALLBACK_STATUS = new Set([401, 402, 403, 413]);
 
 /**
  * 统一 AI 请求接口
  * 支持两种请求类型：
- *   - type: "ocr"     → 图片 OCR 识别（多模态，使用快速模型）
- *   - type: "comment" → AI 生成评语（纯文本，使用快速模型）
- *
- * 策略说明：
- *   两类请求都关闭思考（reasoning_effort: minimal），响应更快且 token 全用于输出。
- *   OCR 本质是"看图抄写"；评语只有 50-80 字，快速模型已能写得切题。
+ *   - type: "ocr"     → 图片 OCR 识别（多模态）
+ *   - type: "comment" → AI 生成评语（纯文本）
  */
 export async function POST(request: NextRequest) {
   try {
@@ -36,11 +52,9 @@ export async function POST(request: NextRequest) {
     const { type } = body;
 
     let messages: Array<Record<string, unknown>>;
-    let model: string;
+    let models: string[];
     let maxTokens: number;
     let temperature: number;
-    /** 思考强度：OCR 与评语都关闭思考以提速 */
-    let reasoningEffort: string | undefined;
 
     if (type === "ocr") {
       // ---- 多模态请求：图片 OCR（快速模型，支持多图） ----
@@ -83,15 +97,13 @@ export async function POST(request: NextRequest) {
           ],
         },
       ];
-      model = OCR_MODEL;
+      models = OCR_MODELS;
       // 多图时适当增大 token 上限
       maxTokens = images.length > 1 ? 8192 : 4096;
       temperature = 0;
-      // 看图抄写不需要推理：关闭思考，实测耗时从约 17s 降到约 3s，且不再占用 max_tokens
-      reasoningEffort = "minimal";
 
     } else if (type === "comment") {
-      // ---- 纯文本请求：生成评语（快速模型，关闭思考） ----
+      // ---- 纯文本请求：生成评语 ----
       const { content, studentInfo, bookTitle, mainTitle } = body as {
         type: string;
         content: string;
@@ -115,11 +127,9 @@ export async function POST(request: NextRequest) {
           content: `你是一位有十几年经验的资深儿童阅读指导老师。请根据以下学生的习作内容，写一段50-80字的老师评语。语气要鼓励、专业、有针对性。只输出评语正文，不要输出其他废话。\n年级/学员信息：${studentInfo || "未提供"}\n${contextInfo}\n习作内容：${content}`,
         },
       ];
-      model = COMMENT_MODEL;
+      models = COMMENT_MODELS;
       maxTokens = 2048;
       temperature = 0.7;
-      // 短评语不需要推理：关闭思考，实测从约 20s 降到约 3s
-      reasoningEffort = "minimal";
 
     } else {
       return NextResponse.json(
@@ -128,28 +138,41 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 调用 OpenAI 兼容格式的 API
-    const response = await fetch(`${AI_BASE_URL}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens: maxTokens,
-        temperature,
-        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-      }),
-    });
+    // 按候选名单依次调用 OpenAI 兼容格式的 API，失败自动换下一个模型
+    let response: Response | null = null;
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
+      const isGpt = model.startsWith("gpt-");
+      response = await fetch(`${AI_BASE_URL}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          max_tokens: maxTokens,
+          // GPT 浮动名只接受默认参数；Gemini 定温度并关闭思考
+          ...(isGpt ? {} : { temperature, reasoning_effort: "minimal" }),
+        }),
+      });
 
-    if (!response.ok) {
+      if (response.ok) {
+        if (i > 0) console.warn(`[AI] ${type} 主模型不可用，已改用备用模型 ${model}`);
+        break;
+      }
+
       const errorText = await response.text();
-      console.error("AI API 响应错误:", response.status, errorText);
+      console.error(`[AI] ${type} 模型 ${model} 响应错误:`, response.status, errorText);
+      if (NO_FALLBACK_STATUS.has(response.status)) break;
+    }
+
+    if (!response || !response.ok) {
+      const status = response?.status ?? 500;
       return NextResponse.json(
-        { error: `AI 服务请求失败 (${response.status})` },
-        { status: response.status }
+        { error: `AI 服务请求失败 (${status})` },
+        { status }
       );
     }
 
