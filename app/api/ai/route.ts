@@ -9,8 +9,8 @@ const AI_BASE_URL = "https://api.aihubmix.com/v1";
 /** OCR 使用 3.5-flash：兼顾识别准确度与响应速度（2.5-flash 已被 aihubmix 下线） */
 const OCR_MODEL = "gemini-3.5-flash";
 
-/** 评语生成使用思考模型：输出更有深度和针对性 */
-const COMMENT_MODEL = "gemini-2.5-pro";
+/** 评语生成使用思考模型：输出更有深度和针对性（gemini-2.5-pro 已被 aihubmix 下线，2026-11 换 3.1-pro-preview） */
+const COMMENT_MODEL = "gemini-3.1-pro-preview";
 
 /**
  * 统一 AI 请求接口
@@ -116,7 +116,7 @@ export async function POST(request: NextRequest) {
         },
       ];
       model = COMMENT_MODEL;
-      maxTokens = 2048;
+      maxTokens = 4096; // 思考模型推理约占 1-2k token，留足正文余量
       temperature = 0.7;
 
     } else {
