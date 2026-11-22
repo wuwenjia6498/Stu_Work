@@ -9,18 +9,18 @@ const AI_BASE_URL = "https://api.aihubmix.com/v1";
 /** OCR 使用 3.5-flash：兼顾识别准确度与响应速度（2.5-flash 已被 aihubmix 下线） */
 const OCR_MODEL = "gemini-3.5-flash";
 
-/** 评语生成使用思考模型：输出更有深度和针对性（gemini-2.5-pro 已被 aihubmix 下线，2026-11 换 3.1-pro-preview） */
-const COMMENT_MODEL = "gemini-3.1-pro-preview";
+/** 评语生成使用快速模型并关闭思考：50-80 字评语不需要推理，实测约 2-4s，质量与 pro 相当（2.5-pro 已下线） */
+const COMMENT_MODEL = "gemini-3.8-flash";
 
 /**
  * 统一 AI 请求接口
  * 支持两种请求类型：
  *   - type: "ocr"     → 图片 OCR 识别（多模态，使用快速模型）
- *   - type: "comment" → AI 生成评语（纯文本，使用思考模型）
+ *   - type: "comment" → AI 生成评语（纯文本，使用快速模型）
  *
  * 策略说明：
- *   OCR 本质是"看图抄写"，不需要复杂推理，非思考模型响应更快且 token 全用于输出。
- *   评语生成需要理解习作内容并写出有深度的评价，思考模型更合适。
+ *   两类请求都关闭思考（reasoning_effort: minimal），响应更快且 token 全用于输出。
+ *   OCR 本质是"看图抄写"；评语只有 50-80 字，快速模型已能写得切题。
  */
 export async function POST(request: NextRequest) {
   try {
@@ -39,7 +39,7 @@ export async function POST(request: NextRequest) {
     let model: string;
     let maxTokens: number;
     let temperature: number;
-    /** 思考强度：OCR 关闭思考以提速，评语保持模型默认 */
+    /** 思考强度：OCR 与评语都关闭思考以提速 */
     let reasoningEffort: string | undefined;
 
     if (type === "ocr") {
@@ -91,7 +91,7 @@ export async function POST(request: NextRequest) {
       reasoningEffort = "minimal";
 
     } else if (type === "comment") {
-      // ---- 纯文本请求：生成评语（思考模型） ----
+      // ---- 纯文本请求：生成评语（快速模型，关闭思考） ----
       const { content, studentInfo, bookTitle, mainTitle } = body as {
         type: string;
         content: string;
@@ -116,8 +116,10 @@ export async function POST(request: NextRequest) {
         },
       ];
       model = COMMENT_MODEL;
-      maxTokens = 4096; // 思考模型推理约占 1-2k token，留足正文余量
+      maxTokens = 2048;
       temperature = 0.7;
+      // 短评语不需要推理：关闭思考，实测从约 20s 降到约 3s
+      reasoningEffort = "minimal";
 
     } else {
       return NextResponse.json(
