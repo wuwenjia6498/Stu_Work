@@ -126,6 +126,8 @@ export default function PosterPage() {
 
   // ---- AI 生成评语相关状态 ----
   const [commentLoading, setCommentLoading] = useState(false);
+  /** 评语模式：快速（GPT，约 3 秒）/ 精细（Gemini Pro，约 30-60 秒） */
+  const [commentMode, setCommentMode] = useState<"fast" | "quality">("fast");
 
   // ---- 图库数据（从 API 动态加载） ----
   const [galleryCategories, setGalleryCategories] = useState<GalleryCategory[]>([]);
@@ -999,7 +1001,15 @@ export default function PosterPage() {
         }));
       }
     } catch { /* 读取失败时静默使用默认值 */ }
+    try {
+      if (localStorage.getItem("poster_comment_mode") === "quality") setCommentMode("quality");
+    } catch { /* 读取失败时使用快速模式 */ }
   }, []);
+
+  const changeCommentMode = (mode: "fast" | "quality") => {
+    setCommentMode(mode);
+    try { localStorage.setItem("poster_comment_mode", mode); } catch { /* 忽略 */ }
+  };
 
   // 所有文字字段或二维码变化时，自动保存到 localStorage（图片不保存，体积过大）
   useEffect(() => {
@@ -1260,6 +1270,7 @@ export default function PosterPage() {
             studentInfo: posterData.studentInfo,
             bookTitle: posterData.bookTitle,
             mainTitle: posterData.mainTitle,
+            mode: commentMode,
           }),
         });
 
@@ -1613,7 +1624,7 @@ export default function PosterPage() {
                 step: "05", title: "撰写老师评语",
                 content: (
                   <div className="space-y-2">
-                    <p><strong className="text-[#314F80]">✨ 智能生成：</strong>填好学员信息和习作正文后，点击 <span className="bg-[#314F80] text-white text-xs px-1.5 py-0.5 rounded">智能生成</span>，系统自动生成一段专业评语，生成后可在文本框中个性化修改。</p>
+                    <p><strong className="text-[#314F80]">✨ 智能生成：</strong>填好学员信息和习作正文后，点击 <span className="bg-[#314F80] text-white text-xs px-1.5 py-0.5 rounded">智能生成</span>，系统自动生成一段专业评语，生成后可在文本框中个性化修改。按钮左边可选 <strong>快速</strong>（约 3 秒）或 <strong>精细</strong>（约 30 秒，对习作的理解更深入，评语更细致贴切）。</p>
                     <p><strong>手动输入：</strong>直接在评语文本框填写，并在署名栏注明老师姓名。</p>
                   </div>
                 )
@@ -1937,6 +1948,21 @@ export default function PosterPage() {
               <div>
                 <div className="flex items-center justify-between">
                   <Label className="text-xs">评语内容</Label>
+                  <div className="flex items-center gap-2">
+                  <div className="flex h-8 rounded-md border border-[#314F80]/30 overflow-hidden text-xs" role="group" aria-label="评语生成模式">
+                    {([["fast", "快速"], ["quality", "精细"]] as const).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        disabled={commentLoading}
+                        aria-pressed={commentMode === mode}
+                        onClick={() => changeCommentMode(mode)}
+                        className={`px-2.5 transition-colors disabled:opacity-60 ${commentMode === mode ? "bg-[#314F80] text-white" : "bg-white text-[#314F80] hover:bg-[#314F80]/10"}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <Button
                     size="sm"
                     className="h-8 text-xs px-3 gap-1.5 bg-[#314F80] hover:bg-[#243d63] text-white border-0 shadow-sm"
@@ -1948,10 +1974,14 @@ export default function PosterPage() {
                     ) : (
                       <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a4 4 0 0 1 4 4c0 1.1-.45 2.1-1.17 2.83L12 12l-2.83-3.17A4 4 0 0 1 12 2z"/><path d="M12 12v10"/><path d="M8 22h8"/><path d="M5 12h14"/></svg>
                     )}
-                    {commentLoading ? "生成中..." : "智能生成"}
+                    {commentLoading ? (commentMode === "quality" ? "精细生成中..." : "生成中...") : "智能生成"}
                   </Button>
+                  </div>
                 </div>
                 <Textarea value={posterData.teacherComment} onChange={e => updateField("teacherComment", e.target.value)} className="mt-1 min-h-[86px] text-sm" placeholder="可手动输入，也可点击「AI 智能生成」自动生成" />
+                {commentMode === "quality" && (
+                  <p className="mt-1 text-[11px] text-gray-500">精细模式约需 30 秒，对习作的理解更深入，评语更细致贴切</p>
+                )}
                 <div className="flex items-start gap-1.5 px-2.5 py-1.5 mt-1.5 bg-amber-50 border border-amber-200 rounded-md text-[11px] text-amber-700 leading-relaxed">
                   <svg className="w-3.5 h-3.5 shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
                   <span>如果是系统生成的评语，请结合实际情况审核，确保评语准确贴切。</span>

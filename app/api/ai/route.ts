@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 
+/** 精细评语（Gemini Pro 思考）约需 30-60 秒，放宽部署平台的函数超时 */
+export const maxDuration = 120;
+
 // ============================================================
 // AI 模型配置（硬编码，不放入 .env.local）
 // ============================================================
@@ -22,12 +25,48 @@ const OCR_MODELS = [
   "gpt-chat-latest",
 ];
 
+/** 精细模式：Pro 模型保留思考，对习作理解更深入、评语更细致贴切，但约需 30-60 秒；不可用时退回 GPT */
+const COMMENT_MODELS_QUALITY = [
+  "gemini-3.1-pro-preview",
+  "gpt-chat-latest",
+];
+
 const COMMENT_MODELS = [
   // 50-80 字评语不需要推理；GPT 浮动名约 3s，不怕下线
   "gpt-chat-latest",
   "gemini-3.8-flash",
   "gemini-3.5-flash",
 ];
+
+/**
+ * 评语的开头 / 结尾写法，每次随机各抽一种。
+ * gpt-chat-latest 不接受 temperature，同样的提示词会反复写出同一套模板
+ * （"你通过……写出了……如果能再加入……会更生动"），加盟商反馈千篇一律，
+ * 所以由代码随机指定结构，让每份评语的写法不同。
+ */
+const COMMENT_OPENINGS = [
+  "开头直接引用习作里最打动你的一句原话",
+  "开头先说孩子在文中流露的情感或想法",
+  "开头先点出这篇习作最突出的一个写作亮点（如用词、动作、对话、想象）",
+  "开头直接称呼孩子，像当面聊天一样回应文中的某件事",
+];
+/** 只有填了课程书目时才可用，避免看图写话时编造书名 */
+const COMMENT_OPENING_WITH_BOOK = "开头先把习作和课程书目联系起来";
+const COMMENT_ENDINGS = [
+  "给一条针对这篇习作内容的具体小建议，用一句话说清可以补写什么",
+  "用一句话表达对孩子下一篇习作的期待，要和本文内容有关",
+  "落在孩子身上一个值得肯定的品质或能力，不提建议",
+];
+
+function pickRandom<T>(list: T[]): T {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+/**
+ * 单个模型的最长等待时间。aihubmix 上 Gemini Pro 波动很大（实测 17-130 秒），
+ * 超时就换下一个模型，保证总耗时在 maxDuration 内且老师不会一直干等。
+ */
+const MODEL_TIMEOUT_MS = 75_000;
 
 /** 这些错误换模型也没用（key 无效 / 余额不足 / 图片过大），直接返回 */
 const NO_FALLBACK_STATUS = new Set([401, 402, 403, 413]);
@@ -55,6 +94,8 @@ export async function POST(request: NextRequest) {
     let models: string[];
     let maxTokens: number;
     let temperature: number;
+    /** 仅对 Gemini 生效；不设则使用模型默认的思考强度 */
+    let reasoningEffort: string | undefined;
 
     if (type === "ocr") {
       // ---- 多模态请求：图片 OCR（快速模型，支持多图） ----
@@ -101,15 +142,17 @@ export async function POST(request: NextRequest) {
       // 多图时适当增大 token 上限
       maxTokens = images.length > 1 ? 8192 : 4096;
       temperature = 0;
+      reasoningEffort = "minimal";
 
     } else if (type === "comment") {
       // ---- 纯文本请求：生成评语 ----
-      const { content, studentInfo, bookTitle, mainTitle } = body as {
+      const { content, studentInfo, bookTitle, mainTitle, mode } = body as {
         type: string;
         content: string;
         studentInfo: string;
         bookTitle?: string;
         mainTitle?: string;
+        mode?: "fast" | "quality";
       };
       if (!content) {
         return NextResponse.json({ error: "缺少习作正文" }, { status: 400 });
@@ -121,15 +164,38 @@ export async function POST(request: NextRequest) {
         ? `课程书目：${bookTitle}\n习作标题：${mainTitle || "未提供"}`
         : `习作类型：看图写话\n习作标题：${mainTitle || "未提供"}`;
 
-      messages = [
-        {
-          role: "user",
-          content: `你是一位有十几年经验的资深儿童阅读指导老师。请根据以下学生的习作内容，写一段50-80字的老师评语。语气要鼓励、专业、有针对性。只输出评语正文，不要输出其他废话。\n年级/学员信息：${studentInfo || "未提供"}\n${contextInfo}\n习作内容：${content}`,
-        },
-      ];
-      models = COMMENT_MODELS;
-      maxTokens = 2048;
+      const opening = pickRandom(
+        hasBook ? [...COMMENT_OPENINGS, COMMENT_OPENING_WITH_BOOK] : COMMENT_OPENINGS
+      );
+      const ending = pickRandom(COMMENT_ENDINGS);
+
+      const prompt = `你是一位有十几年经验的资深儿童阅读指导老师，正在给学生的习作写评语。评语会印在海报上给家长看，每个孩子都应该读到只属于自己的评语。
+
+要求：
+1. 严格控制在60-80个汉字（含标点），一段话，语气温暖、具体，符合学生年级。
+2. 必须引用或点出习作里的一个具体词句、情节或细节（加引号），让人一看就知道是写给这篇习作的。
+3. 本次评语${opening}。
+4. 结尾${ending}。
+5. 禁止使用套话：「语言通顺」「内容完整」「条理清楚」「写得很清楚」「会更生动」「会更有趣」「期待你下次再写写」「继续加油」「老师为你点赞」「你真棒」「继续努力」等。
+6. 只依据下面提供的信息，不要编造书名、人物或情节。称呼孩子时只能用学员信息里的名字；学员信息里没有名字就用"你"。
+7. 只输出评语正文，不要标题、引号包裹或任何解释。
+
+年级/学员信息：${studentInfo || "未提供"}
+${contextInfo}
+习作内容：${content}`;
+
+      messages = [{ role: "user", content: prompt }];
       temperature = 0.7;
+      if (mode === "quality") {
+        models = COMMENT_MODELS_QUALITY;
+        // 思考过程也占 max_tokens，给足余量避免评语被截断
+        maxTokens = 8192;
+        reasoningEffort = undefined;
+      } else {
+        models = COMMENT_MODELS;
+        maxTokens = 2048;
+        reasoningEffort = "minimal";
+      }
 
     } else {
       return NextResponse.json(
@@ -143,20 +209,34 @@ export async function POST(request: NextRequest) {
     for (let i = 0; i < models.length; i++) {
       const model = models[i];
       const isGpt = model.startsWith("gpt-");
-      response = await fetch(`${AI_BASE_URL}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          max_tokens: maxTokens,
-          // GPT 浮动名只接受默认参数；Gemini 定温度并关闭思考
-          ...(isGpt ? {} : { temperature, reasoning_effort: "minimal" }),
-        }),
-      });
+      const isLast = i === models.length - 1;
+      try {
+        response = await fetch(`${AI_BASE_URL}/chat/completions`, {
+          // 最后一个候选不设超时，尽量拿到结果
+          ...(isLast ? {} : { signal: AbortSignal.timeout(MODEL_TIMEOUT_MS) }),
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages,
+            max_tokens: maxTokens,
+            // GPT 浮动名只接受默认参数；Gemini 定温度，并按请求类型决定是否关闭思考
+            ...(isGpt
+              ? {}
+              : { temperature, ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}) }),
+          }),
+        });
+      } catch (err) {
+        if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+          console.error(`[AI] ${type} 模型 ${model} 超过 ${MODEL_TIMEOUT_MS / 1000} 秒未响应，换下一个`);
+          response = null;
+          continue;
+        }
+        throw err;
+      }
 
       if (response.ok) {
         if (i > 0) console.warn(`[AI] ${type} 主模型不可用，已改用备用模型 ${model}`);
