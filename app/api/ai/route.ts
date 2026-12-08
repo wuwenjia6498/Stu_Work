@@ -20,8 +20,9 @@ const AI_BASE_URL = "https://api.aihubmix.com/v1";
  */
 const OCR_MODELS = [
   // 手写识别 Gemini 明显更准（实测能略过老师红笔批注），约 4s；GPT 会把批注一起抄进去，只做兜底
-  "gemini-3.5-flash",
+  // 2026-12-08 起 gemini-3.5-flash 带图片请求在 aihubmix 一律 403，改用 3.8 打头
   "gemini-3.8-flash",
+  "gemini-3.5-flash",
   "gpt-chat-latest",
 ];
 
@@ -68,8 +69,12 @@ function pickRandom<T>(list: T[]): T {
  */
 const MODEL_TIMEOUT_MS = 75_000;
 
-/** 这些错误换模型也没用（key 无效 / 余额不足 / 图片过大），直接返回 */
-const NO_FALLBACK_STATUS = new Set([401, 402, 403, 413]);
+/**
+ * 这些错误换模型也没用（key 无效或被封 / 余额不足 / 图片过大），直接返回。
+ * 注意不含 403：aihubmix 的 403 是单个模型的上游通道故障（2026-12-08 实测
+ * gemini-3.5-flash 带图片一律 403，文字请求正常），应该换下一个模型。
+ */
+const NO_FALLBACK_STATUS = new Set([401, 402, 413]);
 
 /**
  * 被上游安全审核拦截时的提示。
@@ -87,7 +92,7 @@ const CONTENT_POLICY_PATTERN = /content[_ ]?(filter|policy|safety|management)|sa
 
 /** 按状态码给出老师看得懂的错误提示 */
 function friendlyError(status: number): string {
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     return "AI 服务密钥无效或已被封禁，请联系管理员到 aihubmix 后台检查 API Key（风控记录）。";
   }
   if (status === 402) return "AI 服务账户余额不足，请联系管理员充值。";
