@@ -1214,11 +1214,17 @@ export default function PosterPage() {
 
       const data = await res.json();
       if (!res.ok) {
-        toast.error(data.error || "OCR 识别失败，请重试");
+        // 被拦截 / 密钥失效等提示较长，多停留一会儿让老师看完
+        toast.error(data.error || "OCR 识别失败，请重试", { duration: data.blocked ? 12000 : 6000 });
         return;
       }
 
-      setOcrResult(data.result || "");
+      if (!data.result) {
+        toast.warning("没有识别到文字，请确认照片清晰、方向正确后重试");
+        return;
+      }
+
+      setOcrResult(data.result);
       setOcrDialogOpen(true);
 
       // 如果后端检测到输出被截断，弹窗打开后再提示
@@ -1276,7 +1282,7 @@ export default function PosterPage() {
 
         const data = await res.json();
         if (!res.ok) {
-          toast.error(data.error || "评语生成失败，请重试");
+          toast.error(data.error || "评语生成失败，请重试", { duration: data.blocked ? 12000 : 6000 });
           return;
         }
 

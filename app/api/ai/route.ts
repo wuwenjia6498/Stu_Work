@@ -72,6 +72,31 @@ const MODEL_TIMEOUT_MS = 75_000;
 const NO_FALLBACK_STATUS = new Set([401, 402, 403, 413]);
 
 /**
+ * 被上游安全审核拦截时的提示。
+ * aihubmix 只要命中一次内容安全审核就会直接封禁整个 Key（2026-12-07 实际发生过，
+ * 一张手写稿照片被 Gemini 判为敏感 → Key 被封 → 之后全部 401），
+ * 所以命中后绝不能换模型重发同一份内容，直接停下并让老师处理图片。
+ */
+const CONTENT_FILTER_MESSAGES: Record<string, string> = {
+  ocr: "这张图片被 AI 安全审核拦截，未能识别。请把照片裁切到只含文字的区域（不要拍到人脸或其他图案）后再试；同一张图请勿反复提交，以免服务被封禁。",
+  comment: "习作内容被 AI 安全审核拦截，未能生成评语。请检查正文中是否有容易被误判的词句，修改后再试。",
+};
+
+/** 上游返回的错误文本是否表示内容安全拦截（各家措辞不同，宽松匹配） */
+const CONTENT_POLICY_PATTERN = /content[_ ]?(filter|policy|safety|management)|safety|moderation|prohibited|blocked|sensitive|violat/i;
+
+/** 按状态码给出老师看得懂的错误提示 */
+function friendlyError(status: number): string {
+  if (status === 401 || status === 403) {
+    return "AI 服务密钥无效或已被封禁，请联系管理员到 aihubmix 后台检查 API Key（风控记录）。";
+  }
+  if (status === 402) return "AI 服务账户余额不足，请联系管理员充值。";
+  if (status === 413) return "图片过大，请减少图片数量或换更小的照片后重试。";
+  if (status === 429) return "AI 服务请求过于频繁，请稍等一会儿再试。";
+  return `AI 服务请求失败 (${status})，请稍后重试。`;
+}
+
+/**
  * 统一 AI 请求接口
  * 支持两种请求类型：
  *   - type: "ocr"     → 图片 OCR 识别（多模态）
@@ -245,21 +270,34 @@ ${contextInfo}
 
       const errorText = await response.text();
       console.error(`[AI] ${type} 模型 ${model} 响应错误:`, response.status, errorText);
+      // 内容安全拦截：换模型重发同样的内容只会再触发一次风控，直接停
+      if (response.status === 400 && CONTENT_POLICY_PATTERN.test(errorText)) {
+        return NextResponse.json(
+          { error: CONTENT_FILTER_MESSAGES[type], blocked: true },
+          { status: 422 }
+        );
+      }
       if (NO_FALLBACK_STATUS.has(response.status)) break;
     }
 
     if (!response || !response.ok) {
       const status = response?.status ?? 500;
-      return NextResponse.json(
-        { error: `AI 服务请求失败 (${status})` },
-        { status }
-      );
+      return NextResponse.json({ error: friendlyError(status) }, { status });
     }
 
     const data = await response.json();
     const choice = data?.choices?.[0];
     const resultText = choice?.message?.content?.trim() || "";
     const finishReason = choice?.finish_reason;
+
+    // 上游以 200 + finish_reason=content_filter 的形式拦截（实测 Gemini 就是这样，输出为空）
+    if (finishReason === "content_filter") {
+      console.error(`[AI] ${type} 被内容安全审核拦截，已停止，不换模型重试`);
+      return NextResponse.json(
+        { error: CONTENT_FILTER_MESSAGES[type], blocked: true },
+        { status: 422 }
+      );
+    }
 
     // 如果因 token 超限被截断，返回已有内容并附带警告
     if (finishReason === "length") {
